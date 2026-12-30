@@ -7,27 +7,13 @@ use clap::{Arg, ArgAction, Command, crate_version};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use thiserror::Error;
+use uu_acl_xattr::{
+    ACL_ACCESS_XATTR, ACL_DEFAULT_XATTR, ACL_GROUP, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER,
+    ACL_USER_OBJ, Entry, NO_ATTRIBUTE, NO_ID, acl_from_mode, encode_xattr, parse_xattr,
+};
 use uucore::error::{ExitCode, UResult};
 use uzers::{get_group_by_gid, get_group_by_name, get_user_by_name, get_user_by_uid};
-
-const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
-const ACL_DEFAULT_XATTR: &str = "system.posix_acl_default";
-const ACL_XATTR_VERSION: u32 = 2;
-
-const ACL_USER_OBJ: u16 = 0x01;
-const ACL_USER: u16 = 0x02;
-const ACL_GROUP_OBJ: u16 = 0x04;
-const ACL_GROUP: u16 = 0x08;
-const ACL_MASK: u16 = 0x10;
-const ACL_OTHER: u16 = 0x20;
-const NO_ID: u32 = u32::MAX;
-
-#[cfg(target_os = "linux")]
-const ENODATA: i32 = 61;
-#[cfg(target_os = "macos")]
-const ENODATA: i32 = 93;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const ENODATA: i32 = 87;
 
 const USAGE: &str = "Usage:
 \tchacl acl pathname...
@@ -39,54 +25,6 @@ const USAGE: &str = "Usage:
 \tchacl -l pathname...\t[not IRIX compatible]
 \tchacl -r pathname...\t[not IRIX compatible]";
 
-/// One entry of a POSIX ACL
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Entry {
-    tag: u16,
-    perm: u16,
-    id: u32,
-}
-
-fn parse_xattr(value: &[u8]) -> Option<Vec<Entry>> {
-    let (header, entries) = value.split_at_checked(4)?;
-    if u32::from_le_bytes(header.try_into().ok()?) != ACL_XATTR_VERSION || entries.len() % 8 != 0 {
-        return None;
-    }
-    Some(
-        entries
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|e| Entry {
-                tag: u16::from_le_bytes([e[0], e[1]]),
-                perm: u16::from_le_bytes([e[2], e[3]]),
-                id: u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
-            })
-            .collect(),
-    )
-}
-
-fn encode_xattr(entries: &[Entry]) -> Vec<u8> {
-    let mut value = ACL_XATTR_VERSION.to_le_bytes().to_vec();
-    for e in entries {
-        value.extend_from_slice(&e.tag.to_le_bytes());
-        value.extend_from_slice(&e.perm.to_le_bytes());
-        value.extend_from_slice(&e.id.to_le_bytes());
-    }
-    value
-}
-
-fn acl_from_mode(mode: u32) -> Vec<Entry> {
-    [(ACL_USER_OBJ, 6), (ACL_GROUP_OBJ, 3), (ACL_OTHER, 0)]
-        .into_iter()
-        .map(|(tag, shift)| Entry {
-            tag,
-            perm: ((mode >> shift) & 0o7) as u16,
-            id: NO_ID,
-        })
-        .collect()
-}
-
 /// The text of an I/O error without the " (os error N)" suffix
 fn errno_text(err: &std::io::Error) -> String {
     let text = err.to_string();
@@ -96,18 +34,49 @@ fn errno_text(err: &std::io::Error) -> String {
     }
 }
 
+#[derive(Debug, Error)]
+enum ChaclError {
+    #[error("cannot get {what} ACL on '{path}': {}", errno_text(.source))]
+    Get {
+        what: &'static str,
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("cannot set {what} acl on \"{path}\": {}", errno_text(.source))]
+    Set {
+        what: &'static str,
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("error removing {what} acl on \"{path}\": {}", errno_text(.source))]
+    Remove {
+        what: &'static str,
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("opendir failed: {}", errno_text(.0))]
+    Opendir(std::io::Error),
+    #[error("{0} - Invalid argument")]
+    InvalidText(String),
+    #[error("access ACL '{text}': {problem} at entry {at}")]
+    Check {
+        text: String,
+        problem: &'static str,
+        at: usize,
+    },
+}
+
 /// Parses an ACL in the short ("u::rwx,u:bob:r--") or long text form
-fn parse_acl(text: &str) -> Result<Vec<Entry>, String> {
+fn parse_acl(text: &str) -> Option<Vec<Entry>> {
     let mut acl = Vec::new();
-    for (index, entry) in text.split([',', '\n']).enumerate() {
+    for entry in text.split([',', '\n']) {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
-        let invalid = || format!("Invalid argument at entry {}", index + 1);
         let parts: Vec<&str> = entry.split(':').collect();
         let [kind, qualifier, perms] = parts.as_slice() else {
-            return Err(invalid());
+            return None;
         };
         let (tag, id) = match (*kind, qualifier.is_empty()) {
             ("u" | "user", true) => (ACL_USER_OBJ, NO_ID),
@@ -119,22 +88,20 @@ fn parse_acl(text: &str) -> Result<Vec<Entry>, String> {
                 qualifier
                     .parse()
                     .ok()
-                    .or_else(|| get_user_by_name(qualifier).map(|u| u.uid()))
-                    .ok_or_else(invalid)?,
+                    .or_else(|| get_user_by_name(qualifier).map(|u| u.uid()))?,
             ),
             ("g" | "group", false) => (
                 ACL_GROUP,
                 qualifier
                     .parse()
                     .ok()
-                    .or_else(|| get_group_by_name(qualifier).map(|g| g.gid()))
-                    .ok_or_else(invalid)?,
+                    .or_else(|| get_group_by_name(qualifier).map(|g| g.gid()))?,
             ),
-            _ => return Err(invalid()),
+            _ => return None,
         };
         let mut perm = 0;
         if perms.len() > 3 {
-            return Err(invalid());
+            return None;
         }
         for c in perms.chars() {
             perm |= match c {
@@ -142,13 +109,13 @@ fn parse_acl(text: &str) -> Result<Vec<Entry>, String> {
                 'w' => 2,
                 'x' => 1,
                 '-' => 0,
-                _ => return Err(invalid()),
+                _ => return None,
             };
         }
         acl.push(Entry { tag, perm, id });
     }
     acl.sort_by_key(|e| (e.tag, e.id));
-    Ok(acl)
+    Some(acl)
 }
 
 /// Checks that an ACL is complete like acl_check(): the owner, the group and
@@ -237,23 +204,28 @@ fn acl_text(acl: &[Entry]) -> String {
         .join(",")
 }
 
-fn read_acl(path: &str, name: &str, what: &str) -> Result<Option<Vec<Entry>>, String> {
+fn read_acl(path: &str, name: &str, what: &'static str) -> Result<Option<Vec<Entry>>, ChaclError> {
+    let fail = |source| ChaclError::Get {
+        what,
+        path: path.to_string(),
+        source,
+    };
     match xattr::get_deref(path, name) {
         Ok(Some(value)) => parse_xattr(&value)
             .map(Some)
-            .ok_or_else(|| format!("cannot get {what} ACL on '{path}': Invalid argument")),
+            .ok_or_else(|| fail(std::io::Error::from_raw_os_error(libc::EINVAL))),
         Ok(None) => Ok(None),
-        Err(e) if e.raw_os_error() == Some(ENODATA) => Ok(None),
-        Err(e) => Err(format!(
-            "cannot get {what} ACL on '{path}': {}",
-            errno_text(&e)
-        )),
+        Err(e) if e.raw_os_error() == Some(NO_ATTRIBUTE) => Ok(None),
+        Err(e) => Err(fail(e)),
     }
 }
 
-fn list(path: &str) -> Result<(), String> {
-    let metadata = fs::metadata(path)
-        .map_err(|e| format!("cannot get access ACL on '{path}': {}", errno_text(&e)))?;
+fn list(path: &str) -> Result<(), ChaclError> {
+    let metadata = fs::metadata(path).map_err(|source| ChaclError::Get {
+        what: "access",
+        path: path.to_string(),
+        source,
+    })?;
     let access = read_acl(path, ACL_ACCESS_XATTR, "access")?
         .unwrap_or_else(|| acl_from_mode(metadata.permissions().mode()));
     let mut line = format!("{path} [{}", acl_text(&access));
@@ -270,20 +242,24 @@ fn list(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_attribute(path: &str, name: &str, what: &str) -> Result<(), String> {
+fn remove_attribute(path: &str, name: &str, what: &'static str) -> Result<(), ChaclError> {
     match xattr::remove_deref(path, name) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(ENODATA) => Ok(()),
-        Err(e) => Err(format!(
-            "error removing {what} acl on \"{path}\": {}",
-            errno_text(&e)
-        )),
+        Err(e) if e.raw_os_error() == Some(NO_ATTRIBUTE) => Ok(()),
+        Err(source) => Err(ChaclError::Remove {
+            what,
+            path: path.to_string(),
+            source,
+        }),
     }
 }
 
-fn set_access(path: &str, acl: &[Entry]) -> Result<(), String> {
-    let fail =
-        |e: std::io::Error| format!("cannot set access acl on \"{path}\": {}", errno_text(&e));
+fn set_access(path: &str, acl: &[Entry]) -> Result<(), ChaclError> {
+    let fail = |source| ChaclError::Set {
+        what: "access",
+        path: path.to_string(),
+        source,
+    };
     if acl
         .iter()
         .all(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER))
@@ -304,20 +280,26 @@ fn set_access(path: &str, acl: &[Entry]) -> Result<(), String> {
     xattr::set_deref(path, ACL_ACCESS_XATTR, &encode_xattr(acl)).map_err(fail)
 }
 
-fn set_default(path: &str, acl: &[Entry]) -> Result<(), String> {
-    xattr::set_deref(path, ACL_DEFAULT_XATTR, &encode_xattr(acl))
-        .map_err(|e| format!("cannot set default acl on \"{path}\": {}", errno_text(&e)))
+fn set_default(path: &str, acl: &[Entry]) -> Result<(), ChaclError> {
+    xattr::set_deref(path, ACL_DEFAULT_XATTR, &encode_xattr(acl)).map_err(|source| {
+        ChaclError::Set {
+            what: "default",
+            path: path.to_string(),
+            source,
+        }
+    })
 }
 
-fn parse_checked(text: &str) -> Result<Vec<Entry>, String> {
-    let acl = parse_acl(text).map_err(|_| format!("{text} - Invalid argument"))?;
-    check_acl(&acl).map_err(|(at, duplicate)| {
-        let problem = if duplicate {
+fn parse_checked(text: &str) -> Result<Vec<Entry>, ChaclError> {
+    let acl = parse_acl(text).ok_or_else(|| ChaclError::InvalidText(text.to_string()))?;
+    check_acl(&acl).map_err(|(at, duplicate)| ChaclError::Check {
+        text: text.to_string(),
+        problem: if duplicate {
             "Multiple entries of same type"
         } else {
             "Missing or wrong entry"
-        };
-        format!("access ACL '{text}': {problem} at entry {at}")
+        },
+        at,
     })?;
     Ok(acl)
 }
@@ -334,61 +316,65 @@ enum Action {
     SetRecursive(Vec<Entry>),
 }
 
-fn run_one(action: &Action, path: &str) -> Result<(), String> {
-    match action {
-        Action::Set { access, default } => {
-            if let Some(access) = access {
-                set_access(path, access)?;
-            }
-            if let Some(default) = default {
-                set_default(path, default)?;
-            }
-            Ok(())
-        }
-        Action::RemoveAccess => {
-            let metadata = fs::metadata(path).map_err(|e| {
-                format!(
-                    "error removing access acl on \"{path}\": {}",
-                    errno_text(&e)
-                )
-            })?;
-            // the permission bits stay, with the group entry of the ACL
-            let acl = read_acl(path, ACL_ACCESS_XATTR, "access")?
-                .unwrap_or_else(|| acl_from_mode(metadata.permissions().mode()));
-            let base: Vec<Entry> = acl
-                .into_iter()
-                .filter(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER))
-                .collect();
-            set_access(path, &base)
-        }
-        Action::RemoveDefault => remove_attribute(path, ACL_DEFAULT_XATTR, "default"),
-        Action::List => list(path),
-        // handled by `run`
-        Action::RemoveAll | Action::SetRecursive(_) => Ok(()),
+fn set_both(
+    path: &str,
+    access: Option<&[Entry]>,
+    default: Option<&[Entry]>,
+) -> Result<(), ChaclError> {
+    if let Some(access) = access {
+        set_access(path, access)?;
     }
+    if let Some(default) = default {
+        set_default(path, default)?;
+    }
+    Ok(())
+}
+
+fn remove_access(path: &str) -> Result<(), ChaclError> {
+    let metadata = fs::metadata(path).map_err(|source| ChaclError::Remove {
+        what: "access",
+        path: path.to_string(),
+        source,
+    })?;
+    // the permission bits stay, with the group entry of the ACL
+    let acl = read_acl(path, ACL_ACCESS_XATTR, "access")?
+        .unwrap_or_else(|| acl_from_mode(metadata.permissions().mode()));
+    let base: Vec<Entry> = acl
+        .into_iter()
+        .filter(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER))
+        .collect();
+    set_access(path, &base)
 }
 
 /// Runs the action on a path and returns the number of failures; each one is
 /// reported, and the work goes on after it, like the reference does.
 fn run(action: &Action, path: &str) -> u32 {
     let mut errors = 0;
-    let mut report = |result: Result<(), String>| {
-        if let Err(message) = result {
-            eprintln!("chacl: {message}");
+    let mut report = |result: Result<(), ChaclError>| {
+        if let Err(error) = result {
+            eprintln!("chacl: {error}");
             errors += 1;
         }
     };
     match action {
-        Action::RemoveAll => {
-            report(run_one(&Action::RemoveAccess, path));
-            report(run_one(&Action::RemoveDefault, path));
+        Action::Set { access, default } => {
+            report(set_both(path, access.as_deref(), default.as_deref()));
         }
+        Action::RemoveAccess => report(remove_access(path)),
+        Action::RemoveDefault => {
+            report(remove_attribute(path, ACL_DEFAULT_XATTR, "default"));
+        }
+        Action::RemoveAll => {
+            report(remove_access(path));
+            report(remove_attribute(path, ACL_DEFAULT_XATTR, "default"));
+        }
+        Action::List => report(list(path)),
         Action::SetRecursive(acl) => {
             report(set_access(path, acl));
             // a link given on the command line is followed
             if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
                 match fs::read_dir(path) {
-                    Err(e) => report(Err(format!("opendir failed: {}", errno_text(&e)))),
+                    Err(e) => report(Err(ChaclError::Opendir(e))),
                     Ok(entries) => {
                         let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
                         children.sort();
@@ -405,7 +391,6 @@ fn run(action: &Action, path: &str) -> u32 {
                 }
             }
         }
-        _ => report(run_one(action, path)),
     }
     errors
 }
@@ -470,14 +455,17 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         status += run(&action, path);
     }
     if status != 0 {
-        return Err(ExitCode::new(i32::try_from(status).unwrap_or(i32::MAX)));
+        // the status is a single byte: 256 failures must not look like success
+        return Err(ExitCode::new(i32::from(
+            u8::try_from(status).unwrap_or(u8::MAX),
+        )));
     }
     Ok(())
 }
 
 fn checked(text: &str) -> UResult<Vec<Entry>> {
-    parse_checked(text).map_err(|message| {
-        eprintln!("chacl: {message}");
+    parse_checked(text).map_err(|error| {
+        eprintln!("chacl: {error}");
         ExitCode::new(1)
     })
 }
@@ -493,15 +481,11 @@ pub fn uu_app() -> Command {
     Command::new(uucore::util_name())
         .version(crate_version!())
         .about("Change the access control list of a file or directory")
+        // the same forms as the usage error, aligned under clap's "Usage: "
         .override_usage(
-            "chacl acl pathname...
-       chacl -b acl dacl pathname...
-       chacl -d dacl pathname...
-       chacl -R pathname...
-       chacl -D pathname...
-       chacl -B pathname...
-       chacl -l pathname...
-       chacl -r acl pathname...",
+            USAGE
+                .trim_start_matches("Usage:\n\t")
+                .replace("\n\t", "\n       "),
         )
         .arg(
             Arg::new("args")

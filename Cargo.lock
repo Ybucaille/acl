@@ -1171,6 +1171,9 @@ name = "uu_chacl"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "libc",
+ "thiserror",
+ "uu_acl_xattr",
  "uucore",
  "uzers",
  "xattr",
