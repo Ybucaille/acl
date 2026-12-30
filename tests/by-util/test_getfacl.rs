@@ -256,12 +256,14 @@ fn test_missing_file_is_named_and_others_still_listed() {
 
 #[test]
 fn test_flags_line_for_special_mode_bits() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
     at.touch("plain");
     at.touch("special");
+    let gid = std::fs::metadata(at.plus("special")).unwrap().gid();
+    let group = uucore::entries::gid2grp(gid).unwrap_or_else(|_| gid.to_string());
     for (mode, flags) in [
         (0o4755, "s--"),
         (0o2755, "-s-"),
@@ -274,11 +276,7 @@ fn test_flags_line_for_special_mode_bits() {
             .ucmd()
             .arg("special")
             .succeeds()
-            .stdout_contains(format!("# group: {}\n# flags: {flags}\nuser::", {
-                use std::os::unix::fs::MetadataExt;
-                let gid = std::fs::metadata(at.plus("special")).unwrap().gid();
-                uucore::entries::gid2grp(gid).unwrap_or_else(|_| gid.to_string())
-            }));
+            .stdout_contains(format!("# group: {group}\n# flags: {flags}\nuser::"));
     }
     scene
         .ucmd()
@@ -312,6 +310,37 @@ fn test_numeric_owner_and_group() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn test_numeric_named_entries() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("test_file");
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    // u::rw-,u:0:r--,g::r--,g:0:r--,m::r--,o::r--
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, 0),
+        (0x04, 4, u32::MAX),
+        (0x08, 4, 0),
+        (0x10, 4, u32::MAX),
+        (0x20, 4, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    if xattr::set(at.plus("test_file"), "system.posix_acl_access", &acl).is_err() {
+        // The file system has no POSIX ACL support
+        return;
+    }
+    scene
+        .ucmd()
+        .args(&["-n", "-c", "test_file"])
+        .succeeds()
+        .stdout_is("user::rw-\nuser:0:r--\ngroup::r--\ngroup:0:r--\nmask::r--\nother::r--\n\n");
+}
+
+#[test]
 fn test_file_names_from_standard_input() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
@@ -319,8 +348,10 @@ fn test_file_names_from_standard_input() {
     at.touch("second");
     scene
         .ucmd()
-        .args(&["-c", "-"])
+        .arg("-")
         .pipe_in("first\n\nsecond\n")
         .succeeds()
-        .stdout_matches(&regex::Regex::new(r"(?s)^user::.*\n\nuser::.*\n\n$").unwrap());
+        .stdout_matches(
+            &regex::Regex::new(r"(?s)^# file: first\n.*\n\n# file: second\n.*\n\n$").unwrap(),
+        );
 }

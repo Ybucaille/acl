@@ -254,8 +254,8 @@ fn print_output(
     Ok(())
 }
 
-const USAGE_HINT: &str =
-    "Usage: getfacl [-aceEsRLPtpndvh] file ...\nTry `getfacl --help' for more information.";
+const USAGE: &str = "getfacl [-aceEsRLPtpndvh] file ...
+       getfacl [-aceEsRLPtpndvh] -";
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
@@ -274,7 +274,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let mut warned_absolute = false;
 
     let Some(files) = matches.get_many::<String>("file") else {
-        eprintln!("{USAGE_HINT}");
+        eprintln!(
+            "Usage: {}\nTry `getfacl --help' for more information.",
+            USAGE.lines().next().unwrap_or_default()
+        );
         return Err(ExitCode::new(2));
     };
 
@@ -312,9 +315,6 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 }
 
 pub fn uu_app() -> Command {
-    const USAGE: &str = "getfacl [-aceEsRLPtpndvh] file ...
-       getfacl [-aceEsRLPtpndvh] -";
-
     Command::new(uucore::util_name())
         .version(crate_version!())
         .about("Get file access control lists")
