@@ -4,6 +4,8 @@
 // file that was distributed with this source code.
 
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
+use uutests::util::AtPath;
 use uutests::util::TestScenario;
 use uutests::{new_ucmd, util_name};
 
@@ -49,11 +51,35 @@ fn entries(path: &std::path::Path, name: &str) -> Option<Vec<(u16, u16, u32)>> {
 
 const NO_ID: u32 = u32::MAX;
 
+/// Sets an ACL without setfacl, so that a test is only skipped when the file
+/// system has no POSIX ACL support, not when setfacl fails
+#[cfg(target_os = "linux")]
+fn acl_supported(at: &AtPath) -> bool {
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    // u::rw-,u:0:r--,g::r--,m::r--,o::r--
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, NO_ID),
+        (0x02, 4, 0),
+        (0x04, 4, NO_ID),
+        (0x10, 4, NO_ID),
+        (0x20, 4, NO_ID),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    at.touch("acl_probe");
+    xattr::set(at.plus("acl_probe"), ACCESS, &acl).is_ok()
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn test_modify_adds_entries_and_the_mask() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
+    if !acl_supported(at) {
+        return;
+    }
     at.touch("f");
     // 0o640: user rw-, group r--, other ---
     std::fs::set_permissions(
@@ -62,11 +88,7 @@ fn test_modify_adds_entries_and_the_mask() {
     )
     .unwrap();
 
-    // The file system may have no POSIX ACL support
-    let result = scene.ucmd().args(&["-m", "u:0:rw,g:0:x", "f"]).run();
-    if xattr::get(at.plus("f"), ACCESS).is_err() || !result.succeeded() {
-        return;
-    }
+    scene.ucmd().args(&["-m", "u:0:rw,g:0:x", "f"]).succeeds();
     assert_eq!(
         entries(&at.plus("f"), ACCESS).unwrap(),
         vec![
@@ -101,16 +123,16 @@ fn test_modify_adds_entries_and_the_mask() {
 fn test_no_mask_option() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
+    if !acl_supported(at) {
+        return;
+    }
     at.touch("f");
     std::fs::set_permissions(
         at.plus("f"),
         std::os::unix::fs::PermissionsExt::from_mode(0o640),
     )
     .unwrap();
-    let result = scene.ucmd().args(&["-n", "-m", "u:0:rwx", "f"]).run();
-    if xattr::get(at.plus("f"), ACCESS).is_err() || !result.succeeded() {
-        return;
-    }
+    scene.ucmd().args(&["-n", "-m", "u:0:rwx", "f"]).succeeds();
     // a mask that is not recalculated starts from the permissions of the group
     assert_eq!(entries(&at.plus("f"), ACCESS).unwrap()[3], (0x10, 4, NO_ID));
 }
@@ -120,11 +142,11 @@ fn test_no_mask_option() {
 fn test_default_acl_and_removing_it() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
-    at.mkdir("d");
-    let result = scene.ucmd().args(&["-m", "d:u:0:rx", "d"]).run();
-    if xattr::get(at.plus("d"), DEFAULT).is_err() || !result.succeeded() {
+    if !acl_supported(at) {
         return;
     }
+    at.mkdir("d");
+    scene.ucmd().args(&["-m", "d:u:0:rx", "d"]).succeeds();
     let default = entries(&at.plus("d"), DEFAULT).unwrap();
     assert!(default.contains(&(0x02, 5, 0)));
     // the base entries and the mask are added
@@ -216,17 +238,12 @@ fn test_recursive_skips_symlinks_unless_logical() {
 fn test_unchanged_acls_and_masks_are_left_alone() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
-    at.touch("f");
-    at.mkdir("d");
-    if !scene
-        .ucmd()
-        .args(&["-m", "u:0:rwx,m::r", "f"])
-        .run()
-        .succeeded()
-        || xattr::get(at.plus("f"), ACCESS).is_err()
-    {
+    if !acl_supported(at) {
         return;
     }
+    at.touch("f");
+    at.mkdir("d");
+    scene.ucmd().args(&["-m", "u:0:rwx,m::r", "f"]).succeeds();
     // -k does not touch the access ACL, the restrictive mask stays
     let before = entries(&at.plus("f"), ACCESS).unwrap();
     scene.ucmd().args(&["-k", "f"]).succeeds();
@@ -264,17 +281,15 @@ fn test_unchanged_acls_and_masks_are_left_alone() {
 fn test_remove_all_keeps_the_group_entry() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
-    at.touch("f");
-    std::fs::set_permissions(at.plus("f"), std::fs::Permissions::from_mode(0o640)).unwrap();
-    if !scene
-        .ucmd()
-        .args(&["-m", "u:0:rw,g::r,m::rw", "f"])
-        .run()
-        .succeeded()
-        || xattr::get(at.plus("f"), ACCESS).is_err()
-    {
+    if !acl_supported(at) {
         return;
     }
+    at.touch("f");
+    std::fs::set_permissions(at.plus("f"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    scene
+        .ucmd()
+        .args(&["-m", "u:0:rw,g::r,m::rw", "f"])
+        .succeeds();
     scene.ucmd().args(&["-b", "f"]).succeeds();
     // the group keeps r--, not the permissions of the mask
     assert_eq!(
@@ -292,17 +307,15 @@ fn test_remove_all_keeps_the_group_entry() {
 fn test_recursive_default_operations_skip_files() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
-    at.mkdir("d");
-    at.touch("d/x");
-    let result = scene
-        .ucmd()
-        .args(&["-R", "-m", "u:0:r,d:u:0:rx", "d"])
-        .run();
-    if !result.succeeded() {
-        // no POSIX ACL support here
-        result.stderr_does_not_contain("Only directories");
+    if !acl_supported(at) {
         return;
     }
+    at.mkdir("d");
+    at.touch("d/x");
+    scene
+        .ucmd()
+        .args(&["-R", "-m", "u:0:r,d:u:0:rx", "d"])
+        .succeeds();
     assert!(entries(&at.plus("d/x"), ACCESS).is_some());
     assert!(entries(&at.plus("d/x"), DEFAULT).is_none());
     assert!(entries(&at.plus("d"), DEFAULT).is_some());
@@ -313,13 +326,12 @@ fn test_recursive_default_operations_skip_files() {
 fn test_options_apply_in_the_order_given() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
-    at.touch("f");
-    at.mkdir("d");
-    if !scene.ucmd().args(&["-m", "u:0:r", "f"]).run().succeeded()
-        || xattr::get(at.plus("f"), ACCESS).is_err()
-    {
+    if !acl_supported(at) {
         return;
     }
+    at.touch("f");
+    at.mkdir("d");
+    scene.ucmd().args(&["-m", "u:0:r", "f"]).succeeds();
     // -b only removes what came before it
     scene.ucmd().args(&["-b", "-m", "u:0:r", "f"]).succeeds();
     assert!(entries(&at.plus("f"), ACCESS).is_some());
@@ -344,17 +356,15 @@ fn test_options_apply_in_the_order_given() {
 fn test_mask_is_recalculated_without_named_entries() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
-    at.touch("f");
-    std::fs::set_permissions(at.plus("f"), std::fs::Permissions::from_mode(0o640)).unwrap();
-    if !scene
-        .ucmd()
-        .args(&["-m", "u:0:rwx,g::r,m::rwx", "f"])
-        .run()
-        .succeeded()
-        || xattr::get(at.plus("f"), ACCESS).is_err()
-    {
+    if !acl_supported(at) {
         return;
     }
+    at.touch("f");
+    std::fs::set_permissions(at.plus("f"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    scene
+        .ucmd()
+        .args(&["-m", "u:0:rwx,g::r,m::rwx", "f"])
+        .succeeds();
     scene.ucmd().args(&["-x", "u:0", "f"]).succeeds();
     // the mask follows the group entry
     assert_eq!(
@@ -365,4 +375,36 @@ fn test_mask_is_recalculated_without_named_entries() {
             & 0o777,
         0o640
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_names_that_are_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.mkdir("d");
+    let raw = OsStr::from_bytes(b"f\xff");
+    // what a lossy conversion of the name above gives
+    let lossy = "f\u{fffd}";
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7;
+    for dir in [at.plus(""), at.plus("d")] {
+        for name in [raw, OsStr::new(lossy)] {
+            std::fs::write(dir.join(name), "").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o640))
+                .unwrap();
+        }
+    }
+
+    // on the command line
+    scene.ucmd().args(&["-m", "o::rwx"]).arg(raw).succeeds();
+    assert_eq!(mode(&at.plus("").join(raw)), 7);
+    assert_eq!(mode(&at.plus(lossy)), 0);
+
+    // found by a recursive walk
+    scene.ucmd().args(&["-R", "-m", "o::rwx", "d"]).succeeds();
+    assert_eq!(mode(&at.plus("d").join(raw)), 7);
+    assert_eq!(mode(&at.plus("d").join(lossy)), 7);
 }

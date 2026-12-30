@@ -3,76 +3,24 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use clap::{Arg, ArgAction, ArgMatches, Command, crate_version};
+use clap::{Arg, ArgAction, ArgMatches, Command, crate_version, value_parser};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use uucore::error::{ExitCode, UResult};
+use uu_acl_xattr::{
+    ACL_ACCESS_XATTR, ACL_DEFAULT_XATTR, ACL_GROUP, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER,
+    ACL_USER_OBJ, Entry, NO_ATTRIBUTE, NO_ID, acl_from_mode, encode_xattr, parse_xattr,
+};
+use uucore::error::{ExitCode, FromIo, UResult, USimpleError};
+use uucore::show_error;
 use uzers::{get_group_by_name, get_user_by_name};
 
-const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
-const ACL_DEFAULT_XATTR: &str = "system.posix_acl_default";
-const ACL_XATTR_VERSION: u32 = 2;
+const USAGE: &str = "setfacl [-bkndRLPvh] [{-m|-x} acl_spec] [{-M|-X} acl_file] file ...
+       setfacl --restore={file|-}";
 
-const ACL_USER_OBJ: u16 = 0x01;
-const ACL_USER: u16 = 0x02;
-const ACL_GROUP_OBJ: u16 = 0x04;
-const ACL_GROUP: u16 = 0x08;
-const ACL_MASK: u16 = 0x10;
-const ACL_OTHER: u16 = 0x20;
-
-const NO_ID: u32 = u32::MAX;
 /// The `X` permission: execute only for directories and files that already have it
 const COND_X: u16 = 0x8;
-
-/// One entry of a POSIX ACL
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Entry {
-    tag: u16,
-    perm: u16,
-    id: u32,
-}
-
-fn parse_xattr(value: &[u8]) -> Option<Vec<Entry>> {
-    let (header, entries) = value.split_at_checked(4)?;
-    if u32::from_le_bytes(header.try_into().ok()?) != ACL_XATTR_VERSION || entries.len() % 8 != 0 {
-        return None;
-    }
-    Some(
-        entries
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|e| Entry {
-                tag: u16::from_le_bytes([e[0], e[1]]),
-                perm: u16::from_le_bytes([e[2], e[3]]),
-                id: u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
-            })
-            .collect(),
-    )
-}
-
-fn encode_xattr(entries: &[Entry]) -> Vec<u8> {
-    let mut value = ACL_XATTR_VERSION.to_le_bytes().to_vec();
-    for e in entries {
-        value.extend_from_slice(&e.tag.to_le_bytes());
-        value.extend_from_slice(&e.perm.to_le_bytes());
-        value.extend_from_slice(&e.id.to_le_bytes());
-    }
-    value
-}
-
-/// The entries the permission bits of `mode` stand for
-fn acl_from_mode(mode: u32) -> Vec<Entry> {
-    [(ACL_USER_OBJ, 6), (ACL_GROUP_OBJ, 3), (ACL_OTHER, 0)]
-        .into_iter()
-        .map(|(tag, shift)| Entry {
-            tag,
-            perm: ((mode >> shift) & 0o7) as u16,
-            id: NO_ID,
-        })
-        .collect()
-}
 
 fn sort_acl(acl: &mut [Entry]) {
     acl.sort_by_key(|e| (e.tag, e.id));
@@ -166,7 +114,7 @@ fn parse_spec(text: &str, source: Source) -> Result<Vec<Spec>, String> {
             parts.insert(1, "");
         }
         if parts.len() < 2 || parts.len() > 3 {
-            return Err(if parts.len() < 2 && source_needs_perms(source) {
+            return Err(if parts.len() < 2 && matches!(source, Source::Modify) {
                 format!("Option {option} incomplete")
             } else {
                 invalid(start + 1)
@@ -210,10 +158,6 @@ fn parse_spec(text: &str, source: Source) -> Result<Vec<Spec>, String> {
         });
     }
     Ok(specs)
-}
-
-fn source_needs_perms(source: Source) -> bool {
-    matches!(source, Source::Modify)
 }
 
 /// Computes the mask the way setfacl does: the union of the group
@@ -274,24 +218,62 @@ fn apply(acl: &mut Vec<Entry>, tag: u16, id: u32, perm: u16) {
     }
 }
 
+/// -b: only the owner, group and other entries stay; the group keeps what
+/// the mask lets it have. The default ACL goes away.
+fn remove_all(access: &mut Vec<Entry>, default: &mut Vec<Entry>) {
+    let mask = access.iter().find(|e| e.tag == ACL_MASK).map(|e| e.perm);
+    access.retain(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER));
+    if let Some(mask) = mask {
+        for e in access.iter_mut().filter(|e| e.tag == ACL_GROUP_OBJ) {
+            e.perm &= mask;
+        }
+    }
+    default.clear();
+}
+
+/// Turns `X` into execute for a directory, or for a file that already has it
+fn resolve_cond_x(perm: u16, is_dir: bool, acl: &[Entry]) -> u16 {
+    if perm & COND_X == 0 {
+        return perm;
+    }
+    let executable = is_dir || acl.iter().any(|e| e.perm & 1 != 0);
+    (perm & 7) | u16::from(executable)
+}
+
+/// The base entries of a default ACL are always there, filled from the access
+/// ACL
+fn fill_default_base(default: &mut Vec<Entry>, access: &[Entry]) {
+    for (tag, fallback) in [(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, 0), (ACL_OTHER, 0)] {
+        if !default.iter().any(|e| e.tag == tag) {
+            let perm = access
+                .iter()
+                .find(|e| e.tag == tag)
+                .map_or(fallback, |e| e.perm);
+            default.push(Entry {
+                tag,
+                perm,
+                id: NO_ID,
+            });
+        }
+    }
+}
+
 /// Reads an ACL attribute: none if the file has none, an error for anything else
-fn read_acl(path: &str, name: &str) -> Result<Option<Vec<Entry>>, String> {
+fn read_acl(path: &Path, name: &str) -> UResult<Option<Vec<Entry>>> {
     match xattr::get_deref(path, name) {
         Ok(Some(value)) => parse_xattr(&value)
             .map(Some)
-            .ok_or_else(|| format!("{path}: Invalid argument")),
+            .ok_or_else(|| USimpleError::new(1, format!("{}: Invalid argument", path.display()))),
         Ok(None) => Ok(None),
-        Err(e) if e.raw_os_error() == Some(ENODATA) || e.raw_os_error() == Some(ENOTSUP) => {
-            Ok(None)
-        }
-        Err(e) => Err(format!("{path}: {}", errno_text(&e))),
+        Err(e) if matches!(e.raw_os_error(), Some(NO_ATTRIBUTE | libc::ENOTSUP)) => Ok(None),
+        Err(e) => Err(e.map_err_context(|| path.display().to_string())),
     }
 }
 
 /// Applies the changes to `path`. `strict` is false for the files found by
 /// a recursive walk, where default ACLs are only set on directories.
-fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("{path}: {}", errno_text(&e)))?;
+fn process(path: &Path, opts: &Options, strict: bool) -> UResult<()> {
+    let metadata = fs::metadata(path).map_err_context(|| path.display().to_string())?;
     let mode = metadata.permissions().mode();
     let original_access = match read_acl(path, ACL_ACCESS_XATTR)? {
         Some(mut acl) => {
@@ -316,16 +298,7 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
     for op in &opts.ops {
         let (spec, is_modify) = match op {
             Op::RemoveAll => {
-                // only the owner, group and other entries stay; the group
-                // keeps what the mask lets it have
-                let mask = access.iter().find(|e| e.tag == ACL_MASK).map(|e| e.perm);
-                access.retain(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER));
-                if let Some(mask) = mask {
-                    for e in access.iter_mut().filter(|e| e.tag == ACL_GROUP_OBJ) {
-                        e.perm &= mask;
-                    }
-                }
-                default.clear();
+                remove_all(&mut access, &mut default);
                 continue;
             }
             Op::RemoveDefault => {
@@ -349,13 +322,7 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
             &mut access
         };
         if is_modify {
-            let mut perm = spec.perm.unwrap_or(0);
-            if perm & COND_X != 0 {
-                perm &= 7;
-                if metadata.is_dir() || acl.iter().any(|e| e.perm & 1 != 0) {
-                    perm |= 1;
-                }
-            }
+            let perm = resolve_cond_x(spec.perm.unwrap_or(0), metadata.is_dir(), acl);
             if spec.tag == ACL_MASK {
                 explicit_mask[which] = true;
             }
@@ -366,8 +333,12 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
                 || spec.tag == ACL_MASK && named
             {
                 let kind = if to_default { "default" } else { "access" };
-                return Err(format!(
-                    "{path}: Malformed {kind} ACL: Missing or wrong entry"
+                return Err(USimpleError::new(
+                    1,
+                    format!(
+                        "{}: Malformed {kind} ACL: Missing or wrong entry",
+                        path.display()
+                    ),
                 ));
             }
             acl.retain(|e| !(e.tag == spec.tag && e.id == spec.id));
@@ -380,21 +351,8 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
     sort_acl(&mut access);
     if touched[1] || default != original_default {
         if !default.is_empty() {
-            // The base entries of a default ACL are always there, filled
-            // from the final access ACL
-            for (tag, perm) in [(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, 0), (ACL_OTHER, 0)] {
-                if !default.iter().any(|e| e.tag == tag) {
-                    let from_access = access
-                        .iter()
-                        .find(|e| e.tag == tag)
-                        .map_or(perm, |e| e.perm);
-                    default.push(Entry {
-                        tag,
-                        perm: from_access,
-                        id: NO_ID,
-                    });
-                }
-            }
+            // filled from the final access ACL
+            fill_default_base(&mut default, &access);
             if touched[1] {
                 fix_mask(&mut default, explicit_mask[1], opts.no_mask, opts.mask);
             }
@@ -410,34 +368,37 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
         store_default(path, &default)?;
     }
     if default_on_file && strict {
-        return Err(format!("{path}: Only directories can have default ACLs"));
+        return Err(USimpleError::new(
+            1,
+            format!("{}: Only directories can have default ACLs", path.display()),
+        ));
     }
     Ok(())
 }
 
-fn remove_attribute(path: &str, name: &str) -> Result<(), String> {
+fn remove_attribute(path: &Path, name: &str) -> UResult<()> {
     match xattr::remove_deref(path, name) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(ENODATA) => Ok(()),
-        Err(e) => Err(format!("{path}: {}", errno_text(&e))),
+        Err(e) if e.raw_os_error() == Some(NO_ATTRIBUTE) => Ok(()),
+        Err(e) => Err(e.map_err_context(|| path.display().to_string())),
     }
 }
 
-fn store_default(path: &str, acl: &[Entry]) -> Result<(), String> {
+fn store_default(path: &Path, acl: &[Entry]) -> UResult<()> {
     if acl.is_empty() {
         return remove_attribute(path, ACL_DEFAULT_XATTR);
     }
     xattr::set_deref(path, ACL_DEFAULT_XATTR, &encode_xattr(acl))
-        .map_err(|e| format!("{path}: {}", errno_text(&e)))
+        .map_err_context(|| path.display().to_string())
 }
 
-fn store_access(path: &str, acl: &[Entry], mode: u32) -> Result<(), String> {
+fn store_access(path: &Path, acl: &[Entry], mode: u32) -> UResult<()> {
     let minimal = acl
         .iter()
         .all(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER));
     if !minimal {
         return xattr::set_deref(path, ACL_ACCESS_XATTR, &encode_xattr(acl))
-            .map_err(|e| format!("{path}: {}", errno_text(&e)));
+            .map_err_context(|| path.display().to_string());
     }
     // Only the permission bits are left
     let bits = acl.iter().fold(0u32, |bits, e| {
@@ -448,30 +409,8 @@ fn store_access(path: &str, acl: &[Entry], mode: u32) -> Result<(), String> {
         }
     });
     fs::set_permissions(path, fs::Permissions::from_mode((mode & !0o777) | bits))
-        .map_err(|e| format!("{path}: {}", errno_text(&e)))?;
+        .map_err_context(|| path.display().to_string())?;
     remove_attribute(path, ACL_ACCESS_XATTR)
-}
-
-/// The error of a missing attribute: ENODATA on Linux, ENOATTR elsewhere
-#[cfg(target_os = "linux")]
-const ENODATA: i32 = 61;
-#[cfg(target_os = "macos")]
-const ENODATA: i32 = 93;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const ENODATA: i32 = 87;
-/// The error of a file system without extended attributes
-#[cfg(target_os = "linux")]
-const ENOTSUP: i32 = 95;
-#[cfg(not(target_os = "linux"))]
-const ENOTSUP: i32 = 45;
-
-/// The text of an I/O error without the " (os error N)" suffix
-fn errno_text(err: &std::io::Error) -> String {
-    let text = err.to_string();
-    match text.find(" (os error") {
-        Some(pos) => text[..pos].to_string(),
-        None => text,
-    }
 }
 
 /// How -R, -L and -P walk the files
@@ -492,8 +431,8 @@ impl Walk {
             return 0;
         }
         let mut status = 0;
-        if let Err(message) = process(&path.to_string_lossy(), opts, !self.recursive) {
-            eprintln!("{}: {message}", uucore::util_name());
+        if let Err(error) = process(path, opts, !self.recursive) {
+            show_error!("{error}");
             status = 1;
         }
         let descend = self.recursive && (!is_symlink || self.logical) && path.is_dir();
@@ -507,12 +446,7 @@ impl Walk {
                     }
                 }
                 Err(e) => {
-                    eprintln!(
-                        "{}: {}: {}",
-                        uucore::util_name(),
-                        path.display(),
-                        errno_text(&e)
-                    );
+                    show_error!("{}", e.map_err_context(|| path.display().to_string()));
                     status = 1;
                 }
             }
@@ -523,27 +457,17 @@ impl Walk {
 
 fn collect(matches: &ArgMatches) -> Result<Options, String> {
     enum Item<'a> {
-        Modify(&'a String),
-        Remove(&'a String),
+        Spec(&'a String, Source),
         RemoveAll,
         RemoveDefault,
         Default,
     }
     let mut items: Vec<(usize, Item)> = Vec::new();
-    for (id, is_modify) in [("modify", true), ("remove", false)] {
+    for (id, source) in [("modify", Source::Modify), ("remove", Source::Remove)] {
         if let (Some(values), Some(indices)) =
             (matches.get_many::<String>(id), matches.indices_of(id))
         {
-            items.extend(indices.zip(values).map(|(i, v)| {
-                (
-                    i,
-                    if is_modify {
-                        Item::Modify(v)
-                    } else {
-                        Item::Remove(v)
-                    },
-                )
-            }));
+            items.extend(indices.zip(values).map(|(i, v)| (i, Item::Spec(v, source))));
         }
     }
     for (id, item) in [
@@ -576,8 +500,7 @@ fn collect(matches: &ArgMatches) -> Result<Options, String> {
                 ops.push(Op::RemoveDefault);
                 continue;
             }
-            Item::Modify(text) => (text, Source::Modify),
-            Item::Remove(text) => (text, Source::Remove),
+            Item::Spec(text, source) => (text, source),
         };
         for mut spec in parse_spec(text, source)? {
             if default_mode {
@@ -623,14 +546,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     };
     if opts.ops.is_empty() {
         eprintln!(
-            "Usage: {} [-bkndRLPvh] [{{-m|-x}} acl_spec] [{{-M|-X}} acl_file] file ...\nTry `{} --help' for more information.",
-            uucore::util_name(),
+            "Usage: {}\nTry `{} --help' for more information.",
+            USAGE.lines().next().unwrap_or_default(),
             uucore::util_name()
         );
         return Err(ExitCode::new(2));
     }
 
-    let Some(files) = matches.get_many::<String>("file") else {
+    let Some(files) = matches.get_many::<OsString>("file") else {
         eprintln!(
             "Usage: {} [-bkndRLP] {{ -m|-M|-x|-X ... }} file ...\nTry `{} --help' for more information.",
             uucore::util_name(),
@@ -655,9 +578,6 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 }
 
 pub fn uu_app() -> Command {
-    const USAGE: &str = "setfacl [-bkndRLPvh] [{-m|-x} acl_spec] [{-M|-X} acl_file] file ...
-       setfacl --restore={file|-}";
-
     Command::new(uucore::util_name())
         .version(crate_version!())
         .about("Set file access control lists")
@@ -681,6 +601,7 @@ pub fn uu_app() -> Command {
         .arg(
             Arg::new("file")
                 .help("File to modify ACLs for")
+                .value_parser(value_parser!(OsString))
                 .action(ArgAction::Append)
                 .value_name("FILE"),
         )

@@ -1190,6 +1190,8 @@ name = "uu_setfacl"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "libc",
+ "uu_acl_xattr",
  "uucore",
  "uzers",
  "xattr",
