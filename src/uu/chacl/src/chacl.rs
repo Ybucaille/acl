@@ -4,15 +4,18 @@
 // file that was distributed with this source code.
 
 use clap::{Arg, ArgAction, Command, crate_version};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use thiserror::Error;
 use uu_acl_xattr::{
     ACL_ACCESS_XATTR, ACL_DEFAULT_XATTR, ACL_GROUP, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER,
     ACL_USER_OBJ, Entry, NO_ATTRIBUTE, NO_ID, acl_from_mode, encode_xattr, parse_xattr,
 };
-use uucore::error::{ExitCode, UResult};
+use uucore::error::{ExitCode, UResult, strip_errno};
 use uzers::{get_group_by_gid, get_group_by_name, get_user_by_name, get_user_by_uid};
 
 const USAGE: &str = "Usage:
@@ -25,36 +28,27 @@ const USAGE: &str = "Usage:
 \tchacl -l pathname...\t[not IRIX compatible]
 \tchacl -r pathname...\t[not IRIX compatible]";
 
-/// The text of an I/O error without the " (os error N)" suffix
-fn errno_text(err: &std::io::Error) -> String {
-    let text = err.to_string();
-    match text.find(" (os error") {
-        Some(pos) => text[..pos].to_string(),
-        None => text,
-    }
-}
-
 #[derive(Debug, Error)]
 enum ChaclError {
-    #[error("cannot get {what} ACL on '{path}': {}", errno_text(.source))]
+    #[error("cannot get {what} ACL on '{path}': {}", strip_errno(.source))]
     Get {
         what: &'static str,
         path: String,
         source: std::io::Error,
     },
-    #[error("cannot set {what} acl on \"{path}\": {}", errno_text(.source))]
+    #[error("cannot set {what} acl on \"{path}\": {}", strip_errno(.source))]
     Set {
         what: &'static str,
         path: String,
         source: std::io::Error,
     },
-    #[error("error removing {what} acl on \"{path}\": {}", errno_text(.source))]
+    #[error("error removing {what} acl on \"{path}\": {}", strip_errno(.source))]
     Remove {
         what: &'static str,
         path: String,
         source: std::io::Error,
     },
-    #[error("opendir failed: {}", errno_text(.0))]
+    #[error("opendir failed: {}", strip_errno(.0))]
     Opendir(std::io::Error),
     #[error("{0} - Invalid argument")]
     InvalidText(String),
@@ -204,10 +198,10 @@ fn acl_text(acl: &[Entry]) -> String {
         .join(",")
 }
 
-fn read_acl(path: &str, name: &str, what: &'static str) -> Result<Option<Vec<Entry>>, ChaclError> {
+fn read_acl(path: &Path, name: &str, what: &'static str) -> Result<Option<Vec<Entry>>, ChaclError> {
     let fail = |source| ChaclError::Get {
         what,
-        path: path.to_string(),
+        path: path.display().to_string(),
         source,
     };
     match xattr::get_deref(path, name) {
@@ -220,44 +214,45 @@ fn read_acl(path: &str, name: &str, what: &'static str) -> Result<Option<Vec<Ent
     }
 }
 
-fn list(path: &str) -> Result<(), ChaclError> {
+fn list(path: &Path) -> Result<(), ChaclError> {
     let metadata = fs::metadata(path).map_err(|source| ChaclError::Get {
         what: "access",
-        path: path.to_string(),
+        path: path.display().to_string(),
         source,
     })?;
     let access = read_acl(path, ACL_ACCESS_XATTR, "access")?
         .unwrap_or_else(|| acl_from_mode(metadata.permissions().mode()));
-    let mut line = format!("{path} [{}", acl_text(&access));
+    let mut line = path.as_os_str().as_bytes().to_vec();
+    line.extend_from_slice(format!(" [{}", acl_text(&access)).as_bytes());
     if metadata.is_dir()
         && let Some(default) = read_acl(path, ACL_DEFAULT_XATTR, "default")?
         && !default.is_empty()
     {
-        line.push('/');
-        line.push_str(&acl_text(&default));
+        line.push(b'/');
+        line.extend_from_slice(acl_text(&default).as_bytes());
     }
-    line.push(']');
+    line.extend_from_slice(b"]\n");
     // a closed pipe is not an error worth reporting
-    let _ = writeln!(std::io::stdout(), "{line}");
+    let _ = std::io::stdout().write_all(&line);
     Ok(())
 }
 
-fn remove_attribute(path: &str, name: &str, what: &'static str) -> Result<(), ChaclError> {
+fn remove_attribute(path: &Path, name: &str, what: &'static str) -> Result<(), ChaclError> {
     match xattr::remove_deref(path, name) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(NO_ATTRIBUTE) => Ok(()),
         Err(source) => Err(ChaclError::Remove {
             what,
-            path: path.to_string(),
+            path: path.display().to_string(),
             source,
         }),
     }
 }
 
-fn set_access(path: &str, acl: &[Entry]) -> Result<(), ChaclError> {
+fn set_access(path: &Path, acl: &[Entry]) -> Result<(), ChaclError> {
     let fail = |source| ChaclError::Set {
         what: "access",
-        path: path.to_string(),
+        path: path.display().to_string(),
         source,
     };
     if acl
@@ -280,11 +275,11 @@ fn set_access(path: &str, acl: &[Entry]) -> Result<(), ChaclError> {
     xattr::set_deref(path, ACL_ACCESS_XATTR, &encode_xattr(acl)).map_err(fail)
 }
 
-fn set_default(path: &str, acl: &[Entry]) -> Result<(), ChaclError> {
+fn set_default(path: &Path, acl: &[Entry]) -> Result<(), ChaclError> {
     xattr::set_deref(path, ACL_DEFAULT_XATTR, &encode_xattr(acl)).map_err(|source| {
         ChaclError::Set {
             what: "default",
-            path: path.to_string(),
+            path: path.display().to_string(),
             source,
         }
     })
@@ -317,7 +312,7 @@ enum Action {
 }
 
 fn set_both(
-    path: &str,
+    path: &Path,
     access: Option<&[Entry]>,
     default: Option<&[Entry]>,
 ) -> Result<(), ChaclError> {
@@ -330,10 +325,10 @@ fn set_both(
     Ok(())
 }
 
-fn remove_access(path: &str) -> Result<(), ChaclError> {
+fn remove_access(path: &Path) -> Result<(), ChaclError> {
     let metadata = fs::metadata(path).map_err(|source| ChaclError::Remove {
         what: "access",
-        path: path.to_string(),
+        path: path.display().to_string(),
         source,
     })?;
     // the permission bits stay, with the group entry of the ACL
@@ -348,7 +343,7 @@ fn remove_access(path: &str) -> Result<(), ChaclError> {
 
 /// Runs the action on a path and returns the number of failures; each one is
 /// reported, and the work goes on after it, like the reference does.
-fn run(action: &Action, path: &str) -> u32 {
+fn run(action: &Action, path: &Path) -> u32 {
     let mut errors = 0;
     let mut report = |result: Result<(), ChaclError>| {
         if let Err(error) = result {
@@ -385,7 +380,7 @@ fn run(action: &Action, path: &str) -> u32 {
                             {
                                 continue;
                             }
-                            errors += run(action, &child.to_string_lossy());
+                            errors += run(action, &child);
                         }
                     }
                 }
@@ -402,17 +397,14 @@ fn usage_error() -> Box<dyn uucore::error::UError> {
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
-    let args: Vec<String> = args
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    let args: Vec<OsString> = args.skip(1).collect();
     let Some(first) = args.first() else {
         return Err(usage_error());
     };
 
     // The reference does not use getopt for its single option: the first
     // argument selects the action and the rest are its operands
-    let (action, paths): (Action, &[String]) = match first.as_str() {
+    let (action, paths): (Action, &[OsString]) = match &*first.to_string_lossy() {
         "--help" | "-h" if args.len() == 1 => {
             uu_app().print_help()?;
             return Ok(());
@@ -452,7 +444,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
     let mut status = 0;
     for path in paths {
-        status += run(&action, path);
+        status += run(&action, Path::new(path));
     }
     if status != 0 {
         // the status is a single byte: 256 failures must not look like success
@@ -463,14 +455,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     Ok(())
 }
 
-fn checked(text: &str) -> UResult<Vec<Entry>> {
-    parse_checked(text).map_err(|error| {
+fn checked(text: &OsStr) -> UResult<Vec<Entry>> {
+    parse_checked(&text.to_string_lossy()).map_err(|error| {
         eprintln!("chacl: {error}");
         ExitCode::new(1)
     })
 }
 
-fn parse_pair(access: &str, default: &str) -> UResult<Action> {
+fn parse_pair(access: &OsStr, default: &OsStr) -> UResult<Action> {
     Ok(Action::Set {
         access: Some(checked(access)?),
         default: Some(checked(default)?),

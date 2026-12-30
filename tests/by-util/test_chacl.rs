@@ -264,3 +264,46 @@ mod errors {
             .stderr_contains("error removing default acl on \"nosuch\"");
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_names_that_are_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use uutests::util::TestScenario;
+    use uutests::util_name;
+
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.mkdir("d");
+    let raw = OsStr::from_bytes(b"f\xff");
+    // what a lossy conversion of the name above gives
+    let lossy = OsStr::new("f\u{fffd}");
+    let dir = at.plus("d");
+    let mode = |name: &OsStr| {
+        let metadata = std::fs::metadata(dir.join(name)).unwrap();
+        metadata.permissions().mode() & 0o777
+    };
+    for name in [raw, lossy] {
+        std::fs::write(dir.join(name), "").unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // on the command line
+    scene
+        .ucmd()
+        .arg("u::rw-,g::r--,o::---")
+        .arg(dir.join(raw))
+        .succeeds();
+    assert_eq!((mode(raw), mode(lossy)), (0o640, 0o600));
+    let listed = scene.ucmd().arg("-l").arg(dir.join(raw)).succeeds();
+    assert!(listed.stdout().ends_with(b"f\xff [u::rw-,g::r--,o::---]\n"));
+
+    // found by a recursive walk
+    scene
+        .ucmd()
+        .args(&["-r", "u::rwx,g::r-x,o::---", "d"])
+        .succeeds();
+    assert_eq!((mode(raw), mode(lossy)), (0o750, 0o750));
+}
