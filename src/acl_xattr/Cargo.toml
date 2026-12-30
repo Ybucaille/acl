@@ -1,0 +1,19 @@
+[package]
+name = "uu_acl_xattr"
+description = "acl ~ (uutils) Access to the extended attributes of POSIX ACLs"
+repository = "https://github.com/uutils/acl/tree/main/src/acl_xattr"
+
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+
+[lib]
+path = "src/lib.rs"

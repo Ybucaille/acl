@@ -6,6 +6,10 @@
 use clap::{Arg, ArgAction, ArgMatches, Command, crate_version};
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use uu_acl_xattr::{
+    ACL_ACCESS_XATTR, ACL_DEFAULT_XATTR, ACL_GROUP, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER,
+    ACL_USER_OBJ, Entry, acl_from_mode, parse_xattr,
+};
 use uucore::error::{FromIo, UResult};
 use uucore::show;
 use uzers::{get_group_by_gid, get_user_by_uid};
@@ -61,63 +65,11 @@ impl Config {
     }
 }
 
-const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
-const ACL_DEFAULT_XATTR: &str = "system.posix_acl_default";
-const ACL_XATTR_VERSION: u32 = 2;
-
-const ACL_USER_OBJ: u16 = 0x01;
-const ACL_USER: u16 = 0x02;
-const ACL_GROUP_OBJ: u16 = 0x04;
-const ACL_GROUP: u16 = 0x08;
-const ACL_MASK: u16 = 0x10;
-const ACL_OTHER: u16 = 0x20;
-
-/// One entry of a POSIX ACL
-#[derive(Debug, Clone, Copy)]
-struct AclEntry {
-    tag: u16,
-    perm: u16,
-    id: u32,
-}
-
-/// Decodes the extended attribute the kernel stores a POSIX ACL in: a little
-/// endian version 2 header, then 8 byte entries of tag, permissions and id.
-fn parse_acl_xattr(value: &[u8]) -> Option<Vec<AclEntry>> {
-    let (header, entries) = value.split_at_checked(4)?;
-    if u32::from_le_bytes(header.try_into().ok()?) != ACL_XATTR_VERSION || entries.len() % 8 != 0 {
-        return None;
-    }
-    Some(
-        entries
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|e| AclEntry {
-                tag: u16::from_le_bytes([e[0], e[1]]),
-                perm: u16::from_le_bytes([e[2], e[3]]),
-                id: u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
-            })
-            .collect(),
-    )
-}
-
-fn read_acl(file: &str, name: &str) -> Option<Vec<AclEntry>> {
+fn read_acl(file: &str, name: &str) -> Option<Vec<Entry>> {
     xattr::get_deref(file, name)
         .ok()
         .flatten()
-        .and_then(|value| parse_acl_xattr(&value))
-}
-
-/// The entries the permission bits of `mode` stand for, for a file without an ACL
-fn acl_from_mode(mode: u32) -> Vec<AclEntry> {
-    [(ACL_USER_OBJ, 6), (ACL_GROUP_OBJ, 3), (ACL_OTHER, 0)]
-        .into_iter()
-        .map(|(tag, shift)| AclEntry {
-            tag,
-            perm: ((mode >> shift) & 0o7) as u16,
-            id: u32::MAX,
-        })
-        .collect()
+        .and_then(|value| parse_xattr(&value))
 }
 
 fn perm_string(perm: u16) -> String {
@@ -143,7 +95,7 @@ fn group_name(gid: u32) -> String {
     )
 }
 
-fn print_acl(entries: &[AclEntry], prefix: &str, effective: Effective) {
+fn print_acl(entries: &[Entry], prefix: &str, effective: Effective) {
     let mask = entries.iter().find(|e| e.tag == ACL_MASK).map(|e| e.perm);
     for entry in entries {
         let (kind, qualifier) = match entry.tag {

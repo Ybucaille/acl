@@ -52,6 +52,7 @@ regex = "1.10.4"
 tempfile = "3.10.1"
 textwrap = { version = "0.16.1", features = ["terminal_size"] }
 utmpx = "0.2"
+uu_acl_xattr = { version = "0.0.1", path = "src/acl_xattr" }
 uucore = "0.13.0"
 uutests = "0.13.0"
 uzers = "0.12"

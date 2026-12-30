@@ -1160,6 +1160,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
+name = "uu_acl_xattr"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "uu_chacl"
 version = "0.0.1"
 dependencies = [
@@ -1174,6 +1181,7 @@ name = "uu_getfacl"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "uu_acl_xattr",
  "uucore",
  "uzers",
  "xattr",

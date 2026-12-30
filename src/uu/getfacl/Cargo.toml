@@ -17,6 +17,7 @@ uucore = { workspace = true }
 clap = { workspace = true }
 xattr = { workspace = true }
 uzers = { workspace = true }
+uu_acl_xattr = { workspace = true }
 
 [lib]
 path = "src/getfacl.rs"
