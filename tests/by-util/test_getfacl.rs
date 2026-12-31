@@ -315,20 +315,15 @@ fn test_numeric_named_entries() {
     let scene = TestScenario::new(util_name!());
     let at = &scene.fixtures;
     at.touch("test_file");
-    let mut acl = 2u32.to_le_bytes().to_vec();
     // u::rw-,u:0:r--,g::r--,g:0:r--,m::r--,o::r--
-    for (tag, perm, id) in [
-        (0x01u16, 6u16, u32::MAX),
+    let acl = acl_xattr(&[
+        (0x01, 6, u32::MAX),
         (0x02, 4, 0),
         (0x04, 4, u32::MAX),
         (0x08, 4, 0),
         (0x10, 4, u32::MAX),
         (0x20, 4, u32::MAX),
-    ] {
-        acl.extend_from_slice(&tag.to_le_bytes());
-        acl.extend_from_slice(&perm.to_le_bytes());
-        acl.extend_from_slice(&id.to_le_bytes());
-    }
+    ]);
     if xattr::set(at.plus("test_file"), "system.posix_acl_access", &acl).is_err() {
         // The file system has no POSIX ACL support
         return;
