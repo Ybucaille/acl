@@ -426,8 +426,13 @@ impl Walk {
     /// Returns the exit status.
     fn visit(&self, path: &Path, command_line: bool, opts: &Options) -> i32 {
         let is_symlink = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-        // -P skips every symbolic link, -L follows them all; by default only
-        // the ones given on the command line are used
+        // -P rejects a link given on the command line and skips the others, -L
+        // follows them all; by default only the former are used
+        if is_symlink && command_line && self.physical {
+            let error = std::io::Error::from_raw_os_error(libc::ELOOP);
+            show_error!("{}", error.map_err_context(|| path.display().to_string()));
+            return 1;
+        }
         if is_symlink && (self.physical || (self.recursive && !command_line && !self.logical)) {
             return 0;
         }
