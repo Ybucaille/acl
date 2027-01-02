@@ -379,7 +379,8 @@ fn process(path: &Path, opts: &Options, strict: bool) -> UResult<()> {
 fn remove_attribute(path: &Path, name: &str) -> UResult<()> {
     match xattr::remove_deref(path, name) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(NO_ATTRIBUTE) => Ok(()),
+        // without ACL support there is nothing to remove either
+        Err(e) if matches!(e.raw_os_error(), Some(NO_ATTRIBUTE | libc::ENOTSUP)) => Ok(()),
         Err(e) => Err(e.map_err_context(|| path.display().to_string())),
     }
 }
