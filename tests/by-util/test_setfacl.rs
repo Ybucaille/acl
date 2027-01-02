@@ -408,3 +408,97 @@ fn test_names_that_are_not_utf8() {
     assert_eq!(mode(&at.plus("d").join(raw)), 7);
     assert_eq!(mode(&at.plus("d").join(lossy)), 7);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_conditional_execute() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    if !acl_supported(at) {
+        return;
+    }
+    at.mkdir("d");
+    at.touch("plain");
+    at.touch("script");
+    std::fs::set_permissions(at.plus("d"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(at.plus("plain"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    // one execute bit, whoever it is for, is enough
+    std::fs::set_permissions(at.plus("script"), std::fs::Permissions::from_mode(0o601)).unwrap();
+    scene
+        .ucmd()
+        .args(&["-m", "u:0:rX", "d", "plain", "script"])
+        .succeeds();
+    for (name, perm) in [("d", 5), ("plain", 4), ("script", 5)] {
+        let acl = entries(&at.plus(name), ACCESS).unwrap();
+        assert!(acl.contains(&(0x02, perm, 0)), "{name}: {acl:?}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_mask_option() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    if !acl_supported(at) {
+        return;
+    }
+    // the later of --mask and -n wins
+    for (name, args, mask) in [
+        ("explicit", &["-m", "u:0:rwx,m::r"][..], 4),
+        ("recalculated", &["--mask", "-m", "u:0:rwx,m::r"], 7),
+        ("mask_last", &["-n", "--mask", "-m", "u:0:rwx"], 7),
+        ("no_mask_last", &["--mask", "-n", "-m", "u:0:rwx"], 4),
+    ] {
+        at.touch(name);
+        std::fs::set_permissions(at.plus(name), std::fs::Permissions::from_mode(0o640)).unwrap();
+        scene.ucmd().args(args).arg(name).succeeds();
+        let acl = entries(&at.plus(name), ACCESS).unwrap();
+        assert!(acl.contains(&(0x10, mask, NO_ID)), "{name}: {acl:?}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_physical_walk_does_not_follow_symlinks() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.mkdir("d");
+    at.touch("d/x");
+    at.touch("outside");
+    at.symlink_file(at.plus_as_string("outside"), "d/link");
+    at.symlink_file(at.plus_as_string("outside"), "link");
+    at.symlink_dir(at.plus_as_string("d"), "dirlink");
+    for name in ["d/x", "outside"] {
+        std::fs::set_permissions(at.plus(name), std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let mode = |p: &str| std::fs::metadata(at.plus(p)).unwrap().permissions().mode() & 0o7;
+
+    // a link given on the command line is an error
+    for args in [&["-P"][..], &["-R", "-P"], &["-L", "-P"]] {
+        scene
+            .ucmd()
+            .args(args)
+            .args(&["-m", "o::rwx", "link", "dirlink"])
+            .fails()
+            .code_is(1)
+            .stderr_contains("link: Too many levels of symbolic links")
+            .stderr_contains("dirlink: Too many levels of symbolic links");
+        assert_eq!(mode("outside"), 0);
+        assert_eq!(mode("d/x"), 0);
+    }
+
+    // a link met during the walk is skipped
+    scene
+        .ucmd()
+        .args(&["-R", "-P", "-m", "o::rwx", "d"])
+        .succeeds();
+    assert_eq!(mode("d/x"), 7);
+    assert_eq!(mode("outside"), 0);
+
+    // -L after -P wins
+    scene
+        .ucmd()
+        .args(&["-P", "-L", "-m", "o::rwx", "link"])
+        .succeeds();
+    assert_eq!(mode("outside"), 7);
+}
