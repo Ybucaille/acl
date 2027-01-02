@@ -168,8 +168,8 @@ fn calc_mask(acl: &[Entry]) -> u16 {
         .fold(0, |mask, e| mask | e.perm)
 }
 
-/// Updates the mask after a change: it is recomputed when named entries exist
-/// (unless one was given explicitly or -n is used). An existing mask is kept.
+/// Updates the mask after a change: it is recomputed, unless one was given
+/// explicitly or -n is used. --mask always recomputes it.
 fn fix_mask(acl: &mut Vec<Entry>, explicit: bool, no_mask: bool, recalculate: bool) {
     let named = acl.iter().any(|e| matches!(e.tag, ACL_USER | ACL_GROUP));
     let has_mask = acl.iter().any(|e| e.tag == ACL_MASK);
