@@ -28,7 +28,8 @@ is_already_published() {
 PROGS=$(ls -1d src/uu/*/)
 PARTIAL_ORDER=""
 for p in $PROGS; do
-    DEPENDENCIES=$(grep -oE "^uu_[a-z0-9]+" ${p}Cargo.toml)
+    # -w: uu_acl_xattr is not a util, it must not be read as uu_acl
+    DEPENDENCIES=$(grep -owE "^uu_[a-z0-9]+" ${p}Cargo.toml)
 
     # Turn "src/uu/util/" into "util"
     p=${p#src/uu/}
@@ -55,9 +56,10 @@ CRATE_VERSION=$(grep '^version' Cargo.toml | head -n1 | cut -d '"' -f2)
 
 set -e
 
-for p in $TOTAL_ORDER; do
+# The shared crate goes first, the utils depend on it
+for dir in src/acl_xattr $(printf 'src/uu/%s\n' $TOTAL_ORDER); do
     (
-        cd "src/uu/$p"
+        cd "$dir"
         CRATE_NAME=$(grep '^name =' "Cargo.toml" | head -n1 | cut -d '"' -f2)
         #shellcheck disable=SC2086
         if ! is_already_published "$CRATE_NAME" "$CRATE_VERSION"; then
