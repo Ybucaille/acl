@@ -440,7 +440,19 @@ impl Walk {
         if descend {
             match fs::read_dir(path) {
                 Ok(entries) => {
-                    let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                    let mut children = Vec::new();
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => children.push(entry.path()),
+                            Err(e) => {
+                                show_error!(
+                                    "{}",
+                                    e.map_err_context(|| path.display().to_string())
+                                );
+                                status = 1;
+                            }
+                        }
+                    }
                     children.sort();
                     for child in children {
                         status |= self.visit(&child, false, opts);
