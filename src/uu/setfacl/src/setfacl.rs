@@ -445,10 +445,7 @@ impl Walk {
                         match entry {
                             Ok(entry) => children.push(entry.path()),
                             Err(e) => {
-                                show_error!(
-                                    "{}",
-                                    e.map_err_context(|| path.display().to_string())
-                                );
+                                show_error!("{}", e.map_err_context(|| path.display().to_string()));
                                 status = 1;
                             }
                         }
@@ -636,7 +633,7 @@ pub fn uu_app() -> Command {
         )
         .arg(
             Arg::new("no-mask")
-                .overrides_with("no-mask")
+                .overrides_with_all(["no-mask", "mask"])
                 .short('n')
                 .long("no-mask")
                 .action(ArgAction::SetTrue)
@@ -644,7 +641,7 @@ pub fn uu_app() -> Command {
         )
         .arg(
             Arg::new("mask")
-                .overrides_with("mask")
+                .overrides_with_all(["no-mask", "mask"])
                 .long("mask")
                 .action(ArgAction::SetTrue)
                 .help("Recalculate the effective rights mask, even if a mask entry was explicitly given"),
@@ -659,7 +656,7 @@ pub fn uu_app() -> Command {
         )
         .arg(
             Arg::new("logical")
-                .overrides_with("logical")
+                .overrides_with_all(["logical", "physical"])
                 .short('L')
                 .long("logical")
                 .action(ArgAction::SetTrue)
@@ -667,7 +664,7 @@ pub fn uu_app() -> Command {
         )
         .arg(
             Arg::new("physical")
-                .overrides_with("physical")
+                .overrides_with_all(["logical", "physical"])
                 .short('P')
                 .long("physical")
                 .action(ArgAction::SetTrue)
