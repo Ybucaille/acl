@@ -50,6 +50,8 @@ enum ChaclError {
     },
     #[error("opendir failed: {}", strip_errno(.0))]
     Opendir(std::io::Error),
+    #[error("readdir failed: {}", strip_errno(.0))]
+    Readdir(std::io::Error),
     #[error("{0} - Invalid argument")]
     InvalidText(String),
     #[error("access ACL '{text}': {problem} at entry {at}")]
@@ -371,7 +373,13 @@ fn run(action: &Action, path: &Path) -> u32 {
                 match fs::read_dir(path) {
                     Err(e) => report(Err(ChaclError::Opendir(e))),
                     Ok(entries) => {
-                        let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                        let mut children = Vec::new();
+                        for entry in entries {
+                            match entry {
+                                Ok(entry) => children.push(entry.path()),
+                                Err(e) => report(Err(ChaclError::Readdir(e))),
+                            }
+                        }
                         children.sort();
                         for child in children {
                             // symbolic links met on the way are not followed
